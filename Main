@@ -1,0 +1,263 @@
+Exercise: Detect & Repair Configuration Drift on RHEL Using Ansible
+
+Objective
+
+In this exercise, you will:
+	•	Define a simple baseline configuration for your RHEL hosts
+	•	Use Ansible to detect configuration drift
+	•	Report which items are out of compliance
+	•	Automatically repair only the drifted items
+	•	Generate a per-host compliance summary
+	•	Practice important skills:
+	•	service_facts, stat, command, set_fact
+	•	conditional logic with when:
+	•	idempotent design principles
+
+⸻
+
+Scenario
+
+Your Operations team maintains a baseline for all RHEL application hosts:
+	1.	Service Requirement
+firewalld must be installed, running, and enabled.
+	2.	Configuration File Requirement
+/etc/example.conf must contain:
+
+managed_by=ansible
+
+
+	3.	Directory Requirement
+/opt/appdata must exist with:
+	•	owner: root
+	•	group: root
+	•	mode: 0755
+
+Over time, administrators have made changes manually.
+Your task is to write a playbook that:
+	•	Detects system drift
+	•	Reports drift
+	•	Repairs drift
+	•	Verifies idempotence on subsequent runs
+
+⸻
+
+Step 1 – Create Your Playbook
+
+Create a file named:
+
+driftfix.yml
+
+Start with this skeleton:
+
+---
+- name: Detect and repair baseline configuration drift
+  hosts: all
+  gather_facts: yes
+  become: yes
+
+  vars:
+    baseline_service: firewalld
+    baseline_conf_file: /etc/example.conf
+    baseline_conf_line: "managed_by=ansible"
+    baseline_dir: /opt/appdata
+    baseline_dir_mode: "0755"
+
+  tasks:
+    # tasks added in next steps
+
+
+⸻
+
+Step 2 – Gather Service Facts
+
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+This populates ansible_facts.services so you can check service state.
+
+⸻
+
+Step 3 – Detect Service Drift
+
+Add the following boolean logic:
+
+    - name: Determine service drift
+      ansible.builtin.set_fact:
+        drift_service: >-
+          {{
+            (ansible_facts.services[baseline_service + '.service'] is not defined)
+            or (ansible_facts.services[baseline_service + '.service'].state != 'running')
+            or ((ansible_facts.services[baseline_service + '.service'].status | default('disabled')) != 'enabled')
+          }}
+
+This sets drift_service to true when the service is missing, stopped, or disabled.
+
+⸻
+
+Step 4 – Detect Configuration File Drift
+
+A. Check file presence
+
+    - name: Check config file presence
+      ansible.builtin.stat:
+        path: "{{ baseline_conf_file }}"
+      register: conf_stat
+
+B. Check required line
+
+    - name: Check if config file contains baseline line
+      ansible.builtin.command:
+        cmd: "grep -Fx '{{ baseline_conf_line }}' {{ baseline_conf_file }}"
+      register: conf_grep
+      failed_when: false
+      changed_when: false
+
+C. Combine results into a drift boolean
+
+    - name: Determine configuration drift
+      ansible.builtin.set_fact:
+        drift_conf: "{{ (not conf_stat.stat.exists) or (conf_grep.rc != 0) }}"
+
+
+⸻
+
+Step 5 – Detect Directory Drift
+
+A. Get directory details
+
+    - name: Check directory status
+      ansible.builtin.stat:
+        path: "{{ baseline_dir }}"
+      register: dir_stat
+
+B. If missing → drift
+
+    - name: Assume directory drift if missing
+      ansible.builtin.set_fact:
+        drift_dir: "{{ not dir_stat.stat.exists }}"
+
+C. If exists → compare permissions
+
+    - name: Update directory drift when directory exists
+      ansible.builtin.set_fact:
+        drift_dir: "{{ (dir_stat.stat.mode | int(base=8)) != (baseline_dir_mode | int(base=8)) }}"
+      when: dir_stat.stat.exists
+
+
+⸻
+
+Step 6 – Report Drift Status
+
+    - name: Report detected drift on this host
+      ansible.builtin.debug:
+        msg:
+          - "Host:          {{ inventory_hostname }}"
+          - "Service drift: {{ drift_service }}"
+          - "Config drift:  {{ drift_conf }}"
+          - "Dir drift:     {{ drift_dir }}"
+
+
+⸻
+
+Step 7 – Repair Drift
+
+A. Fix service drift
+
+    - name: Ensure baseline service is installed
+      ansible.builtin.package:
+        name: "{{ baseline_service }}"
+        state: present
+      when: drift_service
+
+    - name: Ensure baseline service is running and enabled
+      ansible.builtin.service:
+        name: "{{ baseline_service }}"
+        state: started
+        enabled: true
+      when: drift_service
+
+B. Fix configuration file drift
+
+    - name: Create config file if missing
+      ansible.builtin.copy:
+        dest: "{{ baseline_conf_file }}"
+        content: "{{ baseline_conf_line }}\n"
+        owner: root
+        group: root
+        mode: '0644'
+      when: drift_conf and not conf_stat.stat.exists
+
+    - name: Insert baseline line into config file
+      ansible.builtin.lineinfile:
+        path: "{{ baseline_conf_file }}"
+        line: "{{ baseline_conf_line }}"
+        state: present
+        owner: root
+        group: root
+        mode: '0644'
+      when: drift_conf
+
+C. Fix directory drift
+
+    - name: Ensure baseline directory exists with correct permissions
+      ansible.builtin.file:
+        path: "{{ baseline_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ baseline_dir_mode }}"
+      when: drift_dir
+
+
+⸻
+
+Step 8 – Build a Per-Host Summary
+
+    - name: Build final drift summary for this host
+      ansible.builtin.set_fact:
+        drift_summary:
+          host: "{{ inventory_hostname }}"
+          service_fixed: "{{ drift_service }}"
+          config_fixed: "{{ drift_conf }}"
+          dir_fixed: "{{ drift_dir }}"
+
+Show the summary:
+
+    - name: Show final drift summary for this host
+      ansible.builtin.debug:
+        var: drift_summary
+
+
+⸻
+
+Step 9 – Test Idempotence
+
+1. Break the baseline intentionally
+
+sudo systemctl stop firewalld
+sudo systemctl disable firewalld
+sudo rm -f /etc/example.conf
+sudo rm -rf /opt/appdata
+
+2. Run the playbook
+
+ansible-navigator run driftfix.yml -m stdout
+
+You should see drift repaired.
+
+3. Run again
+
+ansible-navigator run driftfix.yml -m stdout
+
+You should now see changed=0 and *_fixed: false.
+
+⸻
+
+Challenge Tasks (Optional)
+	•	Add tags:
+	•	check → only detect drift
+	•	repair → perform remediation
+	•	Aggregate results using run_once
+	•	Write drift results to a JSON file
+	•	Convert this exercise into an Ansible role
+	•	Add validation to the config file using the validate: parameter
